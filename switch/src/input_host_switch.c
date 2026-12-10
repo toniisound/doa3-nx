@@ -29,6 +29,9 @@ enum {
     XBOX_RIGHT_THUMB = 0x0080u,
 };
 
+/* The quick menu (d3d_presenter_gl.cpp), opened with player 1's R3. */
+extern bool doa3_nx_quick_menu_open(void);
+
 static PadState pads[NX_PORT_COUNT];
 static bool initialized;
 static HidVibrationDeviceHandle vibration_handles[NX_PORT_COUNT][2];
@@ -145,6 +148,15 @@ bool recomp_input_host_mouse_drag(float *dx, float *dy)
 bool recomp_input_host_sample(uint32_t port, RecompInputGamepad *gamepad)
 {
     if (!sample_pad(port, gamepad)) return false;
+    if (port == 0u) {
+        /* Player 1's R3 is the quick menu's own; while the menu is up the
+           game sees player 1's pad at rest. */
+        gamepad->buttons &= (uint16_t)~XBOX_RIGHT_THUMB;
+        if (doa3_nx_quick_menu_open()) {
+            memset(gamepad, 0, sizeof *gamepad);
+            return true;
+        }
+    }
     const uint16_t stick_clicks = gamepad->buttons & (XBOX_LEFT_THUMB | XBOX_RIGHT_THUMB);
     if (combo_hook != NULL) {
         /* While a combo hook is set the stick clicks stay with the runtime;

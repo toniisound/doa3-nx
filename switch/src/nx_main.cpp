@@ -33,9 +33,6 @@ extern "C" void __real_exit(int code) __attribute__((noreturn));
 
 extern "C" int doa3_nx_native_enabled; // doa3_nx_math.c
 
-extern "C" int doa3_nx_boot_menu(int initial_height, int initial_widescreen,
-    int *selected_widescreen, int initial_show_fps, int *selected_show_fps,
-    const uint16_t *font, const char *version); // boot_menu.cpp
 extern "C" {
 static void flushLog(void); // below, with the log devoptab
 }
@@ -341,7 +338,7 @@ struct BootOptions {
     bool unpaced = false;
     bool widescreen = true;
     bool show_fps = true;
-    int resolution = 600; // render height: 720, 600 or 480 (the boot menu; 600 by default)
+    int resolution = 0; // the R3 menu's Graphics: 0 Dynamic, or a fixed 720, 648, 576, 504, 432 or 360
 };
 
 void writeOptions(const BootOptions &options)
@@ -349,8 +346,9 @@ void writeOptions(const BootOptions &options)
     FILE *out = std::fopen(kOptions, "w");
     if (out == nullptr) return;
     std::fprintf(out,
-        "; DOA3 NX options (1 = on, 0 = off). resolution is the last choice of the\n"
-        "; boot menu (720, 600 or 480). Holding a button at boot also switches one\n"
+        "; DOA3 NX options (1 = on, 0 = off). resolution and show_fps are the R3\n"
+        "; menu's Graphics (0 Dynamic, or 720, 648, 576, 504, 432 or 360) and FPS,\n"
+        "; saved when it closes. Holding a button at boot also switches one\n"
         "; for that run: X native_math off, Y texcheck_once on, ZL soft_vblank off,\n"
         "; L gl_vsync on, R unpaced on.\n"
         "resolution=%d\nwidescreen=%d\nshow_fps=%d\nnative_math=%d\nsoft_vblank=%d\ntexcheck_once=%d\ngl_vsync=%d\nunpaced=%d\n",
@@ -381,38 +379,33 @@ BootOptions readOptions()
         else if (!std::strcmp(key, "unpaced")) options.unpaced = on;
         else if (!std::strcmp(key, "widescreen")) options.widescreen = on;
         else if (!std::strcmp(key, "show_fps")) options.show_fps = on;
-        else if (!std::strcmp(key, "resolution") && (value == 720 || value == 600 || value == 480))
-            options.resolution = value;
+        else if (!std::strcmp(key, "resolution")) {
+            // The old boot menu's 600 and 480 become the nearest R3 heights.
+            if (value == 600) value = 576;
+            else if (value == 480) value = 504;
+            if (value == 0 || value == 720 || value == 648 || value == 576 || value == 504 || value == 432 ||
+                value == 360)
+                options.resolution = value;
+        }
     }
     std::fclose(file);
     return options;
 }
 
-// Boot menu (boot_menu.cpp): the render resolution, every launch, the last
-// choice marked. It draws on its own framebuffer, so the text console lets go
-// of the window meanwhile and comes back for error screens afterwards.
-bool chooseResolution(PadState &pad, BootOptions &options)
-{
-    (void)pad;
-    const uint16_t *font = console_state != nullptr ?
-        static_cast<const uint16_t *>(console_state->font.gfx) : nullptr;
-    consoleExit(nullptr);
-    console_state = nullptr;
-    console_ready = false;
-    int widescreen = options.widescreen ? 1 : 0;
-    int show_fps = options.show_fps ? 1 : 0;
-    const int height = doa3_nx_boot_menu(options.resolution, widescreen, &widescreen,
-        show_fps, &show_fps, font, DOA3_NX_VERSION);
-    console_state = consoleInit(nullptr);
-    console_ready = true;
-    if (height == 0) return false;
-    options.resolution = height;
-    options.widescreen = widescreen != 0;
-    options.show_fps = show_fps != 0;
-    return true;
-}
-
 } // namespace
+
+// The quick menu's choices (R3, d3d_presenter_gl.cpp), saved when it closes.
+// Called on the render thread. The file is read again rather than taken from
+// the boot options, so switches held at boot for one run are not saved.
+extern "C" void doa3_nx_save_quick_menu(int resolution, int show_fps)
+{
+    BootOptions saved = readOptions();
+    saved.resolution = resolution;
+    saved.show_fps = show_fps != 0;
+    writeOptions(saved);
+    std::fprintf(stderr, "[nx] quick menu saved: resolution=%d show_fps=%d\n", resolution, show_fps != 0 ? 1 : 0);
+    flushLog();
+}
 
 int main(int argc, char **argv)
 {
@@ -483,25 +476,24 @@ int main(int argc, char **argv)
     if (options.texcheck_once) setenv("RECOMP_GL_TEXCHECK_ONCE", "1", 1);
     // gl_vsync: the render thread also waits for vblank (old double vsync).
     if (options.gl_vsync) setenv("RECOMP_GL_VSYNC", "1", 1);
-    if (!chooseResolution(pad, options)) {
-        std::fprintf(stderr, "[nx] left from the boot menu\n");
-        consoleExit(nullptr);
-        console_ready = false;
-        return 0;
-    }
-    writeOptions(options); // remembers the choice for the next menu
     // The Xbox's widescreen flag selects 16:9; zero keeps the 4:3 image with
     // side bars on widescreen output.
     setenv("RECOMP_D3D_WIDESCREEN", options.widescreen ? "1" : "0", 1);
     {
-        // The game renders 640x480; the presenter scales it to this height.
-        char scale[16];
-        std::snprintf(scale, sizeof scale, "%.4f", options.resolution / 480.0);
+        // The game renders 640x480; the presenter scales it to this height,
+        // and the R3 menu changes it in game (d3d_presenter_gl.cpp). Dynamic
+        // starts at 576 lines.
+        char scale[16], choice[16];
+        const int start = options.resolution != 0 ? options.resolution : 576;
+        std::snprintf(scale, sizeof scale, "%.4f", start / 480.0);
         setenv("RECOMP_D3D_SCALE", scale, 1);
+        std::snprintf(choice, sizeof choice, "%d", options.resolution);
+        setenv("DOA3_NX_RESOLUTION", choice, 1);
     }
     std::printf("\x1b[2J");
     consoleUpdate(nullptr);
-    std::fprintf(stderr, "[nx] resolution: %dp\n", options.resolution);
+    if (options.resolution != 0) std::fprintf(stderr, "[nx] resolution: %dp\n", options.resolution);
+    else std::fprintf(stderr, "[nx] resolution: dynamic\n");
     std::fprintf(stderr, "[nx] options: widescreen=%d native_math=%d soft_vblank=%d texcheck_once=%d gl_vsync=%d unpaced=%d\n",
         options.widescreen, options.native_math, options.soft_vblank, options.texcheck_once, options.gl_vsync, options.unpaced);
     consoleUpdate(nullptr);

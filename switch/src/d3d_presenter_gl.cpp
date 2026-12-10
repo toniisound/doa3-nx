@@ -23,6 +23,7 @@
 #include <switch.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -54,6 +55,15 @@
 extern "C" uint64_t doa3_nx_ticks(void);
 extern "C" void doa3_nx_counter_add(int counter, uint64_t value);
 extern "C" void doa3_nx_render_stage_add(int stage, uint64_t ticks);
+extern "C" void doa3_nx_save_quick_menu(int resolution, int show_fps);  // nx_main.cpp
+
+/* doa3-nx: the quick menu (R3) is open. Read by input_host_switch.c on the
+   game thread, which then holds player 1's pad still for the game. */
+static std::atomic<bool> quick_menu_open{false};
+extern "C" bool doa3_nx_quick_menu_open(void)
+{
+    return quick_menu_open.load(std::memory_order_relaxed);
+}
 
 namespace {
 
@@ -835,6 +845,26 @@ struct RecompD3dPresenter {
     uint32_t fps_window_frames = 0;
     float fps_value = 0.0f;
 
+    // The quick menu's pad (player 1 or the handheld controls), read once a
+    // frame on the render thread.
+    PadState menu_pad{};
+    // The main target's height asked for by the quick menu; applied between
+    // frames, after the present (resizeMain).
+    uint32_t wanted_height = 0;
+
+    // GPU time: a GL_TIMESTAMP pair around each segment's draw loop, read
+    // without waiting once the GPU has passed it (timeGpuFrame).
+    struct SegmentTiming { GLuint queries[2]; };
+    std::vector<SegmentTiming> segment_timings;  // in flight, oldest first
+    std::vector<GLuint> free_timestamps;
+    // Dynamic resolution (stepDynamicResolution): GPU busy time since the
+    // last look, its smoothed value, and when the height last changed.
+    double dynamic_busy_ms = 0.0;
+    uint32_t dynamic_frames = 0;
+    double dynamic_average = 0.0;
+    double gpu_ms = 0.0;  // the last window's GPU time a frame, for the menu
+    std::chrono::steady_clock::time_point dynamic_window{}, dynamic_change{}, dynamic_fits{};
+
     // Bound GL state, so draws skip redundant calls.
     DrawState bound{};
     bool bound_valid = false;
@@ -1404,6 +1434,18 @@ void flushSegment(RecompD3dPresenter *p)
 
     doa3_nx_render_stage_add(3, doa3_nx_ticks() - upload_start);
     StageTimer timer(4);
+    GLuint timestamps[2] = {0u, 0u};
+    if (p->segment_timings.size() < 256u) {
+        for (GLuint &query : timestamps) {
+            if (!p->free_timestamps.empty()) {
+                query = p->free_timestamps.back();
+                p->free_timestamps.pop_back();
+            } else {
+                glGenQueries(1, &query);
+            }
+        }
+        glQueryCounter(timestamps[0], GL_TIMESTAMP);
+    }
     bindTarget(p, seg.target_color, seg.target_depth);
     glViewport(0, 0, static_cast<GLsizei>(seg.target_w), static_cast<GLsizei>(seg.target_h));
     glDepthRangef(0.0f, 1.0f);
@@ -1489,6 +1531,10 @@ void flushSegment(RecompD3dPresenter *p)
         }
         glDrawElementsBaseVertex(q.state.primitive, static_cast<GLsizei>(q.index_count), GL_UNSIGNED_SHORT,
             reinterpret_cast<const void *>(static_cast<uintptr_t>(i_base + q.index_offset)), q.base_vertex);
+    }
+    if (timestamps[0] != 0u) {
+        glQueryCounter(timestamps[1], GL_TIMESTAMP);
+        p->segment_timings.push_back({{timestamps[0], timestamps[1]}});
     }
 
     seg.draws.clear();
@@ -1667,6 +1713,447 @@ void drawFpsOverlay(RecompD3dPresenter *p)
     p->bound_valid = false;
 }
 
+/* ---- Quick menu (doa3-nx, from doa2u-nx) ------------------------------------ */
+
+/* Opened and closed with player 1's R3 (or the handheld's). Up/down picks the
+   row, left/right changes its value at once; closing it saves the choices to
+   doa3-nx.ini (nx_main.cpp). */
+constexpr uint32_t kQuickHeights[] = {720u, 648u, 576u, 504u, 432u, 360u};  // as doa2u-nx
+constexpr int kQuickHeightCount = static_cast<int>(sizeof kQuickHeights / sizeof kQuickHeights[0]);
+
+
+/* Dynamic resolution: the main target's height, lowest first, chosen by the
+   GPU's busy time a frame (the segments' timestamps, which leave out the time
+   the GPU waits for the CPU). Every kDynamicWindowMs the time is averaged. A
+   window over kDynamicDownMs steps down at once, straight to the height
+   predicted (time times the pixel ratio) to fit kDynamicUpMs; a step up waits
+   until the next height is predicted to fit kDynamicUpMs for
+   kDynamicHoldSeconds. DOA3's frame is limited by the CPU (about 16.6 ms in
+   the heaviest fights), not the GPU, so this mostly holds 720. */
+constexpr uint32_t kDynamicSteps[] = {360u, 432u, 504u, 576u, 648u, 720u};
+constexpr int kDynamicStepCount = static_cast<int>(sizeof kDynamicSteps / sizeof kDynamicSteps[0]);
+constexpr uint32_t kDynamicStart = 576u;
+constexpr double kDynamicWindowMs = 50.0;      // three frames
+constexpr double kDynamicDownMs = 12.0;        // of the 16.7 ms a frame has
+constexpr double kDynamicUpMs = 10.0;
+constexpr double kDynamicSettleSeconds = 0.1;  // timestamps lag a few frames behind a change
+constexpr double kDynamicHoldSeconds = 2.0;
+
+struct QuickMenuState {
+    int row = 0;         // 0 Graphics, 1 FPS
+    int resolution = 0;  // 0 Dynamic, i + 1 kQuickHeights[i]
+    bool started = false;
+} quick_menu;
+constexpr int kQuickMenuRows = 2;
+constexpr int kQuickResolutions = 1 + kQuickHeightCount;
+
+void dynamicRestart(RecompD3dPresenter *p)
+{
+    const auto now = std::chrono::steady_clock::now();
+    p->dynamic_busy_ms = 0.0;
+    p->dynamic_frames = 0u;
+    p->dynamic_average = 0.0;
+    p->dynamic_window = p->dynamic_change = p->dynamic_fits = now;
+}
+
+/* The first frame: the choice saved in doa3-nx.ini, which nx_main.cpp hands
+   over as DOA3_NX_RESOLUTION ("0" Dynamic, or a height). nx_main.cpp also
+   starts the presenter at that height, or at kDynamicStart for Dynamic. */
+void quickMenuStart(RecompD3dPresenter *p)
+{
+    if (quick_menu.started) return;
+    quick_menu.started = true;
+    const char *choice = std::getenv("DOA3_NX_RESOLUTION");
+    const long height = choice != nullptr ? std::strtol(choice, nullptr, 10) : 0;
+    quick_menu.resolution = 0;
+    for (int i = 0; i < kQuickHeightCount; ++i)
+        if (height == static_cast<long>(kQuickHeights[i])) quick_menu.resolution = i + 1;
+    const uint32_t start = quick_menu.resolution ? kQuickHeights[quick_menu.resolution - 1] : kDynamicStart;
+    if (start != mainHeight(p)) p->wanted_height = start;
+    dynamicRestart(p);
+    std::fprintf(stderr, "[nx] resolution: %s, starting at %u lines\n",
+        quick_menu.resolution ? "fixed" : "dynamic", start);
+}
+
+void setFpsOverlay(RecompD3dPresenter *p, bool shown)
+{
+    if (p->fps_overlay == shown) return;
+    p->fps_overlay = shown;
+    if (!shown) return;
+    // A fresh count, so the first second shows the rate since it came on.
+    p->fps_window_start = std::chrono::steady_clock::now();
+    p->fps_window_frames = 0;
+    p->fps_value = 0.0f;
+    rebuildFpsOverlay(p);
+}
+
+/* Once a frame, after the present, on the render thread. */
+void quickMenuInput(RecompD3dPresenter *p)
+{
+    padUpdate(&p->menu_pad);
+    const u64 down = padGetButtonsDown(&p->menu_pad);
+    const bool open = quick_menu_open.load(std::memory_order_relaxed);
+    if (down & HidNpadButton_StickR) {
+        quick_menu_open.store(!open, std::memory_order_relaxed);
+        std::fprintf(stderr, "[nx] quick menu %s\n", open ? "closed" : "opened");
+        if (open) {
+            const uint32_t height = quick_menu.resolution ? kQuickHeights[quick_menu.resolution - 1] : 0u;
+            doa3_nx_save_quick_menu(static_cast<int>(height), p->fps_overlay ? 1 : 0);
+        }
+        return;
+    }
+    if (!open) return;
+    if (down & (HidNpadButton_Up | HidNpadButton_StickLUp)) quick_menu.row = std::max(quick_menu.row - 1, 0);
+    if (down & (HidNpadButton_Down | HidNpadButton_StickLDown))
+        quick_menu.row = std::min(quick_menu.row + 1, kQuickMenuRows - 1);
+    const int step = (down & (HidNpadButton_Left | HidNpadButton_StickLLeft)) ? -1
+        : (down & (HidNpadButton_Right | HidNpadButton_StickLRight)) ? 1 : 0;
+    if (step == 0) return;
+    if (quick_menu.row == 0) {
+        // Dynamic, then 720 down to 360: right goes down the list.
+        const int next = std::clamp(quick_menu.resolution + step, 0, kQuickResolutions - 1);
+        if (next == quick_menu.resolution) return;
+        quick_menu.resolution = next;
+        if (next) {
+            p->wanted_height = kQuickHeights[next - 1];
+            std::fprintf(stderr, "[nx] quick menu: graphics %up\n", kQuickHeights[next - 1]);
+        } else {
+            dynamicRestart(p);  // from the height in use
+            std::fprintf(stderr, "[nx] quick menu: graphics dynamic\n");
+        }
+    } else {
+        setFpsOverlay(p, !p->fps_overlay);
+    }
+}
+
+/* A 5 x 7 font for the menu: each dot is a scissored clear of the window,
+   cheap for a panel that is only up while asked for, and needs no shader. */
+const char kOverlayFont[65][42] = {
+    ".....|.....|.....|.....|.....|.....|.....", /* space */
+    "..#..|..#..|..#..|..#..|..#..|.....|..#..", /* ! */
+    ".#.#.|.#.#.|.....|.....|.....|.....|.....", /* " */
+    ".#.#.|#####|.#.#.|.#.#.|#####|.#.#.|.....", /* # */
+    "..#..|.####|#.#..|.###.|..#.#|####.|..#..", /* $ */
+    "##...|##..#|...#.|..#..|.#...|#..##|...##", /* % */
+    ".##..|#..#.|#.#..|.#...|#.#.#|#..#.|.##.#", /* & */
+    "..#..|..#..|.....|.....|.....|.....|.....", /* ' */
+    "...#.|..#..|.#...|.#...|.#...|..#..|...#.", /* ( */
+    ".#...|..#..|...#.|...#.|...#.|..#..|.#...", /* ) */
+    ".....|..#..|#.#.#|.###.|#.#.#|..#..|.....", /* * */
+    ".....|..#..|..#..|#####|..#..|..#..|.....", /* + */
+    ".....|.....|.....|.....|.##..|..#..|.#...", /* , */
+    ".....|.....|.....|#####|.....|.....|.....", /* - */
+    ".....|.....|.....|.....|.....|.##..|.##..", /* . */
+    "....#|....#|...#.|..#..|.#...|#....|#....", /* / */
+    ".###.|#...#|#..##|#.#.#|##..#|#...#|.###.", /* 0 */
+    "..#..|.##..|..#..|..#..|..#..|..#..|.###.", /* 1 */
+    ".###.|#...#|....#|...#.|..#..|.#...|#####", /* 2 */
+    "#####|...#.|..#..|...#.|....#|#...#|.###.", /* 3 */
+    "...#.|..##.|.#.#.|#..#.|#####|...#.|...#.", /* 4 */
+    "#####|#....|####.|....#|....#|#...#|.###.", /* 5 */
+    "..##.|.#...|#....|####.|#...#|#...#|.###.", /* 6 */
+    "#####|....#|...#.|..#..|.#...|.#...|.#...", /* 7 */
+    ".###.|#...#|#...#|.###.|#...#|#...#|.###.", /* 8 */
+    ".###.|#...#|#...#|.####|....#|...#.|.##..", /* 9 */
+    ".....|.##..|.##..|.....|.##..|.##..|.....", /* : */
+    ".....|.##..|.##..|.....|.##..|..#..|.#...", /* ; */
+    "...#.|..#..|.#...|#....|.#...|..#..|...#.", /* < */
+    ".....|.....|#####|.....|#####|.....|.....", /* = */
+    ".#...|..#..|...#.|....#|...#.|..#..|.#...", /* > */
+    ".###.|#...#|....#|...#.|..#..|.....|..#..", /* ? */
+    ".###.|#...#|....#|.##.#|#.#.#|#.#.#|.###.", /* @ */
+    ".###.|#...#|#...#|#...#|#####|#...#|#...#", /* A */
+    "####.|#...#|#...#|####.|#...#|#...#|####.", /* B */
+    ".###.|#...#|#....|#....|#....|#...#|.###.", /* C */
+    "###..|#..#.|#...#|#...#|#...#|#..#.|###..", /* D */
+    "#####|#....|#....|####.|#....|#....|#####", /* E */
+    "#####|#....|#....|####.|#....|#....|#....", /* F */
+    ".###.|#...#|#....|#.###|#...#|#...#|.####", /* G */
+    "#...#|#...#|#...#|#####|#...#|#...#|#...#", /* H */
+    ".###.|..#..|..#..|..#..|..#..|..#..|.###.", /* I */
+    "..###|...#.|...#.|...#.|...#.|#..#.|.##..", /* J */
+    "#...#|#..#.|#.#..|##...|#.#..|#..#.|#...#", /* K */
+    "#....|#....|#....|#....|#....|#....|#####", /* L */
+    "#...#|##.##|#.#.#|#.#.#|#...#|#...#|#...#", /* M */
+    "#...#|#...#|##..#|#.#.#|#..##|#...#|#...#", /* N */
+    ".###.|#...#|#...#|#...#|#...#|#...#|.###.", /* O */
+    "####.|#...#|#...#|####.|#....|#....|#....", /* P */
+    ".###.|#...#|#...#|#...#|#.#.#|#..#.|.##.#", /* Q */
+    "####.|#...#|#...#|####.|#.#..|#..#.|#...#", /* R */
+    ".####|#....|#....|.###.|....#|....#|####.", /* S */
+    "#####|..#..|..#..|..#..|..#..|..#..|..#..", /* T */
+    "#...#|#...#|#...#|#...#|#...#|#...#|.###.", /* U */
+    "#...#|#...#|#...#|#...#|#...#|.#.#.|..#..", /* V */
+    "#...#|#...#|#...#|#.#.#|#.#.#|#.#.#|.#.#.", /* W */
+    "#...#|#...#|.#.#.|..#..|.#.#.|#...#|#...#", /* X */
+    "#...#|#...#|#...#|.#.#.|..#..|..#..|..#..", /* Y */
+    "#####|....#|...#.|..#..|.#...|#....|#####", /* Z */
+    ".###.|.#...|.#...|.#...|.#...|.#...|.###.", /* [ */
+    "#....|#....|.#...|..#..|...#.|....#|....#", /* backslash */
+    ".###.|...#.|...#.|...#.|...#.|...#.|.###.", /* ] */
+    "..#..|.#.#.|#...#|.....|.....|.....|.....", /* ^ */
+    ".....|.....|.....|.....|.....|.....|#####", /* _ */
+    ".....|.....|.#...|#.#.#|...#.|.....|.....", /* ~ */
+};
+
+void drawOverlayText(int x, int y, int dot, const char *text, const float color[4])
+{
+    for (; *text != '\0'; ++text, x += 6 * dot) {
+        int c = static_cast<unsigned char>(*text);
+        if (c >= 'a' && c <= 'z') c -= 'a' - 'A';
+        const int index = c >= ' ' && c <= '_' ? c - ' ' : c == '~' ? 64 : '?' - ' ';
+        const char *glyph = kOverlayFont[index];
+        for (int row = 0; row < 7; ++row) {
+            for (int column = 0; column < 5; ++column) {
+                if (glyph[row * 6 + column] != '#') continue;
+                // Window rows count up from the bottom.
+                glScissor(x + column * dot, y - (row + 1) * dot, dot, dot);
+                glClearBufferfv(GL_COLOR, 0, color);
+            }
+        }
+    }
+}
+
+/* The quick menu's panel, centred on the window, over the game. Drawn on the
+   default framebuffer after the present pass, before the swap. */
+void drawQuickMenu(RecompD3dPresenter *p)
+{
+    if (!quick_menu_open.load(std::memory_order_relaxed)) return;
+    const int width = static_cast<int>(p->window_w), height = static_cast<int>(p->window_h);
+    const int dot = std::max(2, height / 180), small = std::max(2, dot * 3 / 4);
+    char graphics[16];
+    if (quick_menu.resolution)
+        std::snprintf(graphics, sizeof graphics, "%uP", kQuickHeights[quick_menu.resolution - 1]);
+    else
+        std::snprintf(graphics, sizeof graphics, "DYNAMIC");
+    const char *const names[kQuickMenuRows] = {"GRAPHICS", "FPS"};
+    const char *const values[kQuickMenuRows] = {graphics, p->fps_overlay ? "ON" : "OFF"};
+    char rows[kQuickMenuRows][48];
+    for (int r = 0; r < kQuickMenuRows; ++r) {
+        if (quick_menu.row == r)
+            std::snprintf(rows[r], sizeof rows[r], "> %-10s < %s >", names[r], values[r]);
+        else
+            std::snprintf(rows[r], sizeof rows[r], "  %-10s   %s", names[r], values[r]);
+    }
+    char notes[2][64] = {};
+    if (quick_menu.row == 0) {
+        if (quick_menu.resolution)
+            std::snprintf(notes[0], sizeof notes[0], "THE 3D HELD AT %s, LOWER IS LIGHTER", graphics);
+        else
+            std::snprintf(notes[0], sizeof notes[0], "DYNAMIC: %uP TO %uP, THE HIGHEST THE GPU HOLDS",
+                kDynamicSteps[0], kDynamicSteps[kDynamicStepCount - 1]);
+        std::snprintf(notes[1], sizeof notes[1], "3D NOW AT %uX%u, GPU %.1f MS A FRAME", mainWidth(p),
+            mainHeight(p), p->gpu_ms);
+    } else {
+        std::snprintf(notes[0], sizeof notes[0], "THE FRAME COUNTER IN THE CORNER");
+    }
+    const char *const help = "UP/DOWN: ROW   LEFT/RIGHT: CHANGE   R3: CLOSE (SAVED)";
+
+    const int big_line = 10 * dot, small_line = 10 * small;
+    int text_width = static_cast<int>(std::strlen(help)) * 6 * small;
+    for (int r = 0; r < kQuickMenuRows; ++r)
+        text_width = std::max(text_width, static_cast<int>(std::strlen(rows[r])) * 6 * dot);
+    for (const auto &note : notes)
+        text_width = std::max(text_width, static_cast<int>(std::strlen(note)) * 6 * small);
+    const int panel_width = text_width + 8 * dot;
+    const int panel_height = 2 * dot + (1 + kQuickMenuRows) * big_line + 3 * small_line + 3 * dot;
+    const int panel_left = (width - panel_width) / 2, left = panel_left + 4 * dot;
+    const int panel_top = (height + panel_height) / 2;  // window rows count up
+
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glEnable(GL_SCISSOR_TEST);
+    const float shade[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    glScissor(panel_left, panel_top - panel_height, panel_width, panel_height);
+    glClearBufferfv(GL_COLOR, 0, shade);
+    const float white[4] = {0.9f, 0.9f, 0.9f, 1.0f}, grey[4] = {0.6f, 0.6f, 0.6f, 1.0f},
+        selected[4] = {1.0f, 0.85f, 0.1f, 1.0f};
+    int top = panel_top - 2 * dot;
+    drawOverlayText(left, top, dot, "QUICK MENU", white);
+    top -= big_line + dot;
+    for (int r = 0; r < kQuickMenuRows; ++r, top -= big_line)
+        drawOverlayText(left, top, dot, rows[r], quick_menu.row == r ? selected : grey);
+    top -= dot;
+    for (const auto &note : notes) {
+        if (note[0] != '\0') drawOverlayText(left, top, small, note, white);
+        top -= small_line;
+    }
+    drawOverlayText(left, top - dot, small, help, grey);
+    glDisable(GL_SCISSOR_TEST);
+    p->bound_valid = false;
+}
+
+/* After the swap: the segment timestamps the GPU has passed, oldest first,
+   added to the dynamic window's busy time. Never waits for the GPU. */
+void timeGpuFrame(RecompD3dPresenter *p)
+{
+    size_t resolved = 0u;
+    for (; resolved < p->segment_timings.size(); ++resolved) {
+        const auto &timing = p->segment_timings[resolved];
+        GLuint available = 0u;
+        glGetQueryObjectuiv(timing.queries[1], GL_QUERY_RESULT_AVAILABLE, &available);
+        if (!available) break;
+        GLuint64 begin = 0u, end = 0u;
+        glGetQueryObjectui64v(timing.queries[0], GL_QUERY_RESULT, &begin);
+        glGetQueryObjectui64v(timing.queries[1], GL_QUERY_RESULT, &end);
+        p->free_timestamps.push_back(timing.queries[0]);
+        p->free_timestamps.push_back(timing.queries[1]);
+        if (end > begin) p->dynamic_busy_ms += (end - begin) / 1.0e6;
+    }
+    p->segment_timings.erase(p->segment_timings.begin(),
+        p->segment_timings.begin() + static_cast<std::ptrdiff_t>(resolved));
+}
+
+/* Once a frame, after the present: the next frame's height while Dynamic. */
+void stepDynamicResolution(RecompD3dPresenter *p)
+{
+    ++p->dynamic_frames;
+    const auto now = std::chrono::steady_clock::now();
+    if (std::chrono::duration<double, std::milli>(now - p->dynamic_window).count() < kDynamicWindowMs) return;
+    const double busy = p->dynamic_busy_ms / p->dynamic_frames;
+    p->dynamic_busy_ms = 0.0;
+    p->dynamic_frames = 0u;
+    p->dynamic_window = now;
+    p->gpu_ms = busy;
+    // Once a second (20 windows): what the thresholds below are tuned on.
+    static unsigned windows = 0u;
+    if (++windows % 20u == 0u)
+        std::fprintf(stderr, "[nx] gpu %.2f ms a frame at %u lines (%s)\n", busy, mainHeight(p),
+            quick_menu.resolution ? "fixed" : "dynamic");
+    if (quick_menu.resolution != 0) return;
+    const double since_change = std::chrono::duration<double>(now - p->dynamic_change).count();
+    // Timestamps resolve a few frames late: right after a change they are still the old height's.
+    if (since_change < kDynamicSettleSeconds) return;
+    double &average = p->dynamic_average;
+    // Up slowly (smoothed), down at once: a heavy window sets the average itself.
+    average = average > 0.0 && busy <= kDynamicDownMs ? average * 0.7 + busy * 0.3 : std::max(busy, average);
+    const uint32_t current = mainHeight(p);
+    int step = 0;
+    while (step + 1 < kDynamicStepCount && kDynamicSteps[step + 1] <= current) ++step;
+    const auto predicted = [&](int s) {
+        const double ratio = static_cast<double>(kDynamicSteps[s]) / current;
+        return average * ratio * ratio;
+    };
+    int next = step;
+    if (average > kDynamicDownMs && step > 0) {
+        next = 0;
+        for (int s = step - 1; s >= 0; --s) {
+            if (predicted(s) <= kDynamicUpMs) { next = s; break; }
+        }
+    } else if (step + 1 < kDynamicStepCount) {
+        if (predicted(step + 1) > kDynamicUpMs) p->dynamic_fits = now;
+        if (since_change >= kDynamicHoldSeconds &&
+            std::chrono::duration<double>(now - p->dynamic_fits).count() >= kDynamicHoldSeconds)
+            next = step + 1;
+    }
+    if (next == step) return;
+    std::fprintf(stderr, "[nx] dynamic resolution: %u -> %u lines (gpu %.2f ms a frame)\n",
+        current, kDynamicSteps[next], average);
+    average = predicted(next);
+    p->wanted_height = kDynamicSteps[next];
+    p->dynamic_change = p->dynamic_fits = now;
+}
+
+/* Copies a colour texture's whole image into another, filtered to its size. */
+void blitColor(RecompD3dPresenter *p, GLuint from, uint32_t from_w, uint32_t from_h,
+    GLuint to, uint32_t to_w, uint32_t to_h)
+{
+    GLuint framebuffers[2] = {0u, 0u};
+    glGenFramebuffers(2, framebuffers);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, framebuffers[0]);
+    glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, from, 0);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, framebuffers[1]);
+    glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, to, 0);
+    glBlitFramebuffer(0, 0, static_cast<GLint>(from_w), static_cast<GLint>(from_h), 0, 0,
+        static_cast<GLint>(to_w), static_cast<GLint>(to_h), GL_COLOR_BUFFER_BIT, GL_LINEAR);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0u);
+    glDeleteFramebuffers(2, framebuffers);
+    p->bound_target_color = p->bound_target_depth = UINT32_MAX;
+}
+
+/* Between frames, on the render thread: the main target and its copies made
+   again at a new height. Only the main target scales (offscreen targets keep
+   the guest's size). The picture and the front buffer copy are scaled over,
+   so the next frame's first reads of them still see the last frame; the back
+   buffer copy is taken from the main target whenever it is sampled. Depth
+   targets sized from the main target go, and are made again on their next
+   use. */
+void resizeMain(RecompD3dPresenter *p, uint32_t wanted)
+{
+    flushSegment(p);
+    const uint32_t old_w = mainWidth(p), old_h = mainHeight(p);
+    const float old_scale = p->scale;
+    const bool old_mips = p->copy_mips;
+    p->scale = static_cast<float>(wanted) / static_cast<float>(p->config.height);
+    const uint32_t w = mainWidth(p), h = mainHeight(p);
+    if (w == old_w && h == old_h) return;
+
+    while (glGetError() != GL_NO_ERROR) {}
+    uint32_t copy_levels = 1u;
+    if (p->scale != 1.0f) {
+        while ((std::max(w, h) >> copy_levels) != 0u) ++copy_levels;
+    }
+    const GLuint color = createTexture2D(GL_RGBA8, w, h, 1u);
+    GLuint depth = 0;
+    glGenRenderbuffers(1, &depth);
+    glBindRenderbuffer(GL_RENDERBUFFER, depth);
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH32F_STENCIL8, static_cast<GLsizei>(w), static_cast<GLsizei>(h));
+    const GLuint back_copy = createTexture2D(GL_RGBA8, w, h, copy_levels);
+    const GLuint front_copy = createTexture2D(GL_RGBA8, w, h, copy_levels);
+    if (glGetError() != GL_NO_ERROR || color == 0u || depth == 0u || back_copy == 0u || front_copy == 0u) {
+        glDeleteTextures(1, &color);
+        glDeleteRenderbuffers(1, &depth);
+        glDeleteTextures(1, &back_copy);
+        glDeleteTextures(1, &front_copy);
+        p->scale = old_scale;
+        p->copy_mips = old_mips;
+        std::fprintf(stderr, "[nx] resolution: %u lines could not be made; staying at %u\n", wanted, old_h);
+        return;
+    }
+
+    glDisable(GL_SCISSOR_TEST);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glDepthMask(GL_TRUE);
+    glStencilMask(0xffu);
+    blitColor(p, p->backbuffer_color, old_w, old_h, color, w, h);
+    if (p->frontbuffer_used) {
+        blitColor(p, p->frontbuffer_copy, old_w, old_h, front_copy, w, h);
+        if (copy_levels > 1u) {
+            glBindTexture(GL_TEXTURE_2D, front_copy);
+            glGenerateMipmap(GL_TEXTURE_2D);
+        }
+    }
+    glDeleteTextures(1, &p->backbuffer_color);
+    glDeleteRenderbuffers(1, &p->backbuffer_depth);
+    glDeleteTextures(1, &p->backbuffer_copy);
+    glDeleteTextures(1, &p->frontbuffer_copy);
+    p->backbuffer_color = color;
+    p->backbuffer_depth = depth;
+    p->backbuffer_copy = back_copy;
+    p->frontbuffer_copy = front_copy;
+    p->copy_mips = copy_levels > 1u;
+
+    unsigned depths = 0u;
+    for (size_t i = 0u; i < p->depth_targets.size();) {
+        DepthTargetEntry &entry = p->depth_targets[i];
+        if (!entry.host_main) { ++i; continue; }
+        glDeleteRenderbuffers(1, &entry.renderbuffer);
+        p->target_bytes -= entry.bytes;
+        entry = p->depth_targets.back();
+        p->depth_targets.pop_back();
+        ++depths;
+    }
+
+    bindTarget(p, p->backbuffer_color, p->backbuffer_depth);
+    glClearDepthf(1.0f);
+    glClearStencil(0);
+    glClear(GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+    p->segment.target_color = p->segment.target_depth = 0u;
+    p->bound_target_color = p->bound_target_depth = UINT32_MAX;
+    p->bound_valid = false;
+    std::fprintf(stderr, "[nx] resolution: %ux%u -> %ux%u (depth targets %u)\n", old_w, old_h, w, h, depths);
+}
+
 void presentFrame(RecompD3dPresenter *p)
 {
     StageTimer timer(5);  // includes the swap, reported separately too
@@ -1701,6 +2188,7 @@ void presentFrame(RecompD3dPresenter *p)
     glBindVertexArray(0);
     glClipControlPtr(GL_UPPER_LEFT, GL_ZERO_TO_ONE);
     drawFpsOverlay(p);
+    drawQuickMenu(p);
 
     // GL errors are not checked per call; report the first few per second.
     static uint32_t error_reports = 0;
@@ -1715,6 +2203,14 @@ void presentFrame(RecompD3dPresenter *p)
     }
 
     if (p->frontbuffer_copy && p->frontbuffer_used) copyMainTo(p, p->frontbuffer_copy);
+    timeGpuFrame(p);
+    quickMenuStart(p);
+    quickMenuInput(p);
+    stepDynamicResolution(p);
+    if (p->wanted_height != 0u) {
+        if (p->wanted_height != mainHeight(p)) resizeMain(p, p->wanted_height);
+        p->wanted_height = 0u;
+    }
 }
 
 } // namespace
@@ -1732,7 +2228,7 @@ RecompD3dPresenterError gl_backend_create(const RecompD3dPresenterConfig *config
     // Switch default 1.5 renders 960x720 for the 720p screen.
     if (const char *scale = std::getenv("RECOMP_D3D_SCALE")) {
         const float value = static_cast<float>(std::atof(scale));
-        if (std::isfinite(value) && value >= 1.0f) p->scale = std::min(value, 3.0f);
+        if (std::isfinite(value) && value >= 0.5f) p->scale = std::min(value, 3.0f);
     }
     const char *widescreen = std::getenv("RECOMP_D3D_WIDESCREEN");
     p->widescreen = widescreen != nullptr && std::strcmp(widescreen, "0") != 0;
@@ -1811,7 +2307,8 @@ RecompD3dPresenterError gl_backend_create(const RecompD3dPresenterConfig *config
     }
     p->present_rect = glGetUniformLocation(p->present_program, "u_rect");
     p->present_gamma = glGetUniformLocation(p->present_program, "u_gamma");
-    if (p->fps_overlay) {
+    {
+        // Always built: the quick menu (R3) turns the counter on and off.
         const GLuint fps_vs = compileShader(GL_VERTEX_SHADER, kFpsVertex, 0);
         const GLuint fps_fs = compileShader(GL_FRAGMENT_SHADER, kFpsFragment, 0);
         p->fps_program = (fps_vs && fps_fs) ? linkProgram(fps_vs, fps_fs, 0) : 0;
@@ -1834,8 +2331,9 @@ RecompD3dPresenterError gl_backend_create(const RecompD3dPresenterConfig *config
         glBindVertexArray(0);
         p->fps_window_start = std::chrono::steady_clock::now();
         rebuildFpsOverlay(p);
-        std::fprintf(stderr, "[gl] FPS overlay enabled\\n");
+        std::fprintf(stderr, "[gl] FPS overlay %s\n", p->fps_overlay ? "on" : "off");
     }
+    padInitializeDefault(&p->menu_pad);
     glGenVertexArrays(1, &p->empty_vao);
 
     eglSwapInterval(p->display, 0);  // see gl_backend_set_immediate_present

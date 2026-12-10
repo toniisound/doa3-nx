@@ -87,15 +87,26 @@ Start it from the homebrew menu, preferably through a game (title takeover)
 for the full memory budget. Saves go to `disc/.recomp-storage`, and each boot
 rewrites `sdmc:/switch/doa3-nx/doa3-nx.log`.
 
+The game starts straight away, with no boot menu. Press **R3** in game for
+the quick menu (up/down picks a row, left/right changes it, R3 closes it and
+saves the choices; player 1's pad is held still for the game meanwhile):
+
+- **Graphics**: **Dynamic** (default: the 3D goes between 360p and 720p, the
+  highest the GPU holds at 60 fps, by its measured time a frame) or a fixed
+  720p, 648p, 576p, 504p, 432p or 360p. Applied at once, between frames.
+  DOA3 is mostly limited by the CPU, so Dynamic usually stays at 720p.
+- **FPS**: the frame counter in the top-left corner, on or off.
+
 Options live in `sdmc:/switch/doa3-nx/doa3-nx.ini`, written with the
-defaults on the first run: `widescreen` (16:9), `native_math`,
+defaults on the first run: `resolution` and `show_fps` (the quick menu's
+choices; `resolution=0` is Dynamic), `widescreen` (16:9), `native_math`,
 `soft_vblank`, `texcheck_once`, `gl_vsync` and `unpaced`. The CPU is not
 boosted by the app, since boost mode slows the GPU; use sys-clk to raise the
 CPU clock (1785 MHz, docked and handheld). `-DDOA3_NX_PRESENTER=probe` builds the stage 1 CPU-only presenter.
 
 Controls: Switch B/A/Y/X are Xbox A/B/X/Y by position; L/R are Black/White,
-ZL/ZR the triggers, + is START and - is BACK. Quit with HOME or
-ZL+ZR+(-)+(+).
+ZL/ZR the triggers, + is START and - is BACK. Player 1's R3 opens the quick
+menu. Quit with HOME or ZL+ZR+(-)+(+).
 
 ## Credits
 

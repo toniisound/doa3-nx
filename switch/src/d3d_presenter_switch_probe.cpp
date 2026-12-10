@@ -205,3 +205,9 @@ void recomp_d3d_presenter_set_immediate_present(bool enabled)
 void recomp_d3d_presenter_report_draw_textures(void) {}
 
 }
+
+// The quick menu lives in the OpenGL presenter; the probe has none.
+extern "C" bool doa3_nx_quick_menu_open(void)
+{
+    return false;
+}
